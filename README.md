@@ -17,6 +17,10 @@ A Model Context Protocol (MCP) server providing geospatial tools for AI agents. 
 - **File I/O**: Read/write Shapefiles, GeoJSON, GeoPackage
 - **CRS Transformation**: Convert between coordinate reference systems
 
+## Hosted deployment
+
+A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/matbel91765-gis-mcp-server).
+
 ## Installation
 
 ```bash
