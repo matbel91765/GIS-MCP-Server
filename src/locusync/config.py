@@ -89,6 +89,8 @@ class Config:
     workdir: str = "/tmp/locusync"
     # Hard cap on feature count for in-memory geometry operations (DoS guard).
     max_features: int = 50000
+    # Optional PostGIS DSN (postgresql://...) enabling the SQL spatial tools.
+    postgis_dsn: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -133,6 +135,8 @@ class Config:
             config.workdir = workdir
         if max_features := os.getenv("LOCUSYNC_MAX_FEATURES"):
             config.max_features = int(max_features)
+        if postgis_dsn := os.getenv("POSTGIS_DSN"):
+            config.postgis_dsn = postgis_dsn
 
         # Cache overrides
         if (enabled := os.getenv("LOCUSYNC_CACHE_ENABLED")) is not None:

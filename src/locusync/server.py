@@ -63,6 +63,7 @@ from locusync.tools.geometry import (
 from locusync.tools.geometry import (
     validate_geometry as _validate_geometry,
 )
+from locusync.tools.postgis import list_spatial_tables, run_spatial_query
 from locusync.tools.raster import (
     calculate_hillshade as _calculate_hillshade,
 )
@@ -549,6 +550,29 @@ async def spatial_weights(
 ) -> dict[str, Any]:
     """Create and analyze a spatial weights matrix."""
     return await _create_spatial_weights(features, weight_type, k)
+
+
+# =============================================================================
+# POSTGIS TOOLS
+# =============================================================================
+
+@mcp.tool()
+async def postgis_query(
+    sql: Annotated[str, Field(description="Read-only SELECT/WITH spatial SQL query")],
+    limit: Annotated[int, Field(description="Max rows to return (capped at 10000)")] = 1000,
+) -> dict[str, Any]:
+    """Run a read-only spatial SQL query against PostGIS.
+
+    Wrap geometry columns in ST_AsGeoJSON(geom) to get GeoJSON back. Requires
+    POSTGIS_DSN to be configured and the '.[postgis]' extra installed.
+    """
+    return await run_spatial_query(sql, limit)
+
+
+@mcp.tool()
+async def postgis_tables() -> dict[str, Any]:
+    """List spatial tables registered in the PostGIS geometry_columns view."""
+    return await list_spatial_tables()
 
 
 def main() -> None:
