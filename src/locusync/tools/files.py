@@ -1,5 +1,6 @@
 """File I/O tools for GIS MCP Server."""
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -94,7 +95,8 @@ async def read_geo_file(
         if limit:
             read_kwargs["rows"] = limit
 
-        gdf = gpd.read_file(str(path), **read_kwargs)
+        # Offload blocking I/O+parse off the event loop.
+        gdf = await asyncio.to_thread(gpd.read_file, str(path), **read_kwargs)
 
         if gdf.empty:
             return make_error_response("File contains no features")
@@ -213,8 +215,8 @@ async def write_geo_file(
         # Ensure parent directory exists
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write file
-        gdf.to_file(str(out_path), driver=driver)
+        # Write file (offload blocking serialization off the event loop).
+        await asyncio.to_thread(gdf.to_file, str(out_path), driver=driver)
 
         # Get file info
         file_size_mb = out_path.stat().st_size / (1024 * 1024)
@@ -288,8 +290,10 @@ async def spatial_join(
         if left_gdf.crs != right_gdf.crs:
             right_gdf = right_gdf.to_crs(left_gdf.crs)
 
-        # Perform spatial join
-        result = gpd.sjoin(left_gdf, right_gdf, how=how, predicate=predicate)
+        # Perform spatial join (CPU-heavy → run in a worker thread)
+        result = await asyncio.to_thread(
+            gpd.sjoin, left_gdf, right_gdf, how=how, predicate=predicate
+        )
 
         # Convert to GeoJSON
         geojson = result.__geo_interface__
@@ -341,7 +345,7 @@ async def clip_features(
         # Parse clip geometry
         if clip_geometry.get("type") == "FeatureCollection":
             clip_gdf = gpd.GeoDataFrame.from_features(clip_geometry.get("features", []))
-            clip_geom = clip_gdf.unary_union
+            clip_geom = clip_gdf.union_all()
         elif clip_geometry.get("type") == "Feature":
             clip_geom = shape(clip_geometry.get("geometry"))
         else:
@@ -351,8 +355,8 @@ async def clip_features(
         if gdf.crs is None:
             gdf = gdf.set_crs("EPSG:4326")
 
-        # Clip
-        result = gpd.clip(gdf, clip_geom)
+        # Clip (CPU-heavy → run in a worker thread)
+        result = await asyncio.to_thread(gpd.clip, gdf, clip_geom)
 
         if result.empty:
             return make_error_response("Clip resulted in no features")
@@ -409,15 +413,15 @@ async def dissolve_features(
                 f"Field '{by}' not found. Available: {list(gdf.columns)}"
             )
 
-        # Dissolve
+        # Dissolve (CPU-heavy → run in a worker thread)
         if by:
-            result = gdf.dissolve(by=by, aggfunc=aggfunc).reset_index()
+            result = await asyncio.to_thread(
+                lambda: gdf.dissolve(by=by, aggfunc=aggfunc).reset_index()
+            )
         else:
             # Dissolve all into one
-            result = gpd.GeoDataFrame(
-                geometry=[gdf.unary_union],
-                crs=gdf.crs
-            )
+            union = await asyncio.to_thread(gdf.union_all)
+            result = gpd.GeoDataFrame(geometry=[union], crs=gdf.crs)
 
         # Convert to GeoJSON
         geojson = result.__geo_interface__
@@ -480,8 +484,8 @@ async def overlay_features(
         if gdf1.crs != gdf2.crs:
             gdf2 = gdf2.to_crs(gdf1.crs)
 
-        # Perform overlay
-        result = gpd.overlay(gdf1, gdf2, how=how)
+        # Perform overlay (CPU-heavy → run in a worker thread)
+        result = await asyncio.to_thread(gpd.overlay, gdf1, gdf2, how=how)
 
         if result.empty:
             return make_error_response(f"Overlay '{how}' resulted in no features")
@@ -541,9 +545,11 @@ async def merge_features(
         target_crs = gdfs[0].crs
         gdfs = [gdf.to_crs(target_crs) if gdf.crs != target_crs else gdf for gdf in gdfs]
 
-        # Concatenate
+        # Concatenate (CPU-heavy → run in a worker thread)
         import pandas as pd
-        result = gpd.GeoDataFrame(pd.concat(gdfs, ignore_index=True), crs=target_crs)
+        result = await asyncio.to_thread(
+            lambda: gpd.GeoDataFrame(pd.concat(gdfs, ignore_index=True), crs=target_crs)
+        )
 
         # Convert to GeoJSON
         geojson = result.__geo_interface__
