@@ -50,6 +50,26 @@ class OpenElevationConfig:
 
 
 @dataclass
+class CacheConfig:
+    """Configuration for the in-process result cache."""
+
+    enabled: bool = True
+    ttl: float = 86400.0  # 24h — geocoding/routing/elevation are stable
+    maxsize: int = 2048
+
+
+@dataclass
+class ServerConfig:
+    """Runtime/transport configuration for the MCP server."""
+
+    transport: str = "stdio"  # stdio | http | sse
+    host: str = "0.0.0.0"
+    port: int = 8000
+    # Optional bearer token. When set (HTTP/SSE), unauthenticated calls are rejected.
+    auth_token: str = ""
+
+
+@dataclass
 class Config:
     """Main configuration for LocuSync Server."""
 
@@ -58,11 +78,17 @@ class Config:
     valhalla: ValhallaConfig = field(default_factory=ValhallaConfig)
     pelias: PeliasConfig = field(default_factory=PeliasConfig)
     open_elevation: OpenElevationConfig = field(default_factory=OpenElevationConfig)
+    cache: CacheConfig = field(default_factory=CacheConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
 
     # General settings
     default_crs: str = "EPSG:4326"  # WGS84
     max_file_size_mb: int = 100
     temp_dir: str = "/tmp/locusync"
+    # Sandbox root for file-I/O tools. read_file/write_file cannot escape it.
+    workdir: str = "/tmp/locusync"
+    # Hard cap on feature count for in-memory geometry operations (DoS guard).
+    max_features: int = 50000
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -102,6 +128,29 @@ class Config:
             config.default_crs = crs
         if temp_dir := os.getenv("GIS_TEMP_DIR"):
             config.temp_dir = temp_dir
+            config.workdir = temp_dir
+        if workdir := os.getenv("LOCUSYNC_WORKDIR"):
+            config.workdir = workdir
+        if max_features := os.getenv("LOCUSYNC_MAX_FEATURES"):
+            config.max_features = int(max_features)
+
+        # Cache overrides
+        if (enabled := os.getenv("LOCUSYNC_CACHE_ENABLED")) is not None:
+            config.cache.enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+        if ttl := os.getenv("LOCUSYNC_CACHE_TTL"):
+            config.cache.ttl = float(ttl)
+        if maxsize := os.getenv("LOCUSYNC_CACHE_MAXSIZE"):
+            config.cache.maxsize = int(maxsize)
+
+        # Server/transport overrides
+        if transport := os.getenv("LOCUSYNC_TRANSPORT"):
+            config.server.transport = transport.strip().lower()
+        if host := os.getenv("LOCUSYNC_HOST"):
+            config.server.host = host
+        if port := os.getenv("LOCUSYNC_PORT"):
+            config.server.port = int(port)
+        if token := os.getenv("LOCUSYNC_AUTH_TOKEN"):
+            config.server.auth_token = token
 
         return config
 

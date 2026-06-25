@@ -5,7 +5,9 @@ from typing import Any, cast
 
 import aiohttp
 
+from locusync.cache import cached
 from locusync.config import get_config
+from locusync.http import get_session
 from locusync.utils import (
     make_error_response,
     make_success_response,
@@ -32,23 +34,24 @@ async def _open_elevation_request(locations: list[dict[str, float]]) -> dict[str
     config = get_config()
     url = f"{config.open_elevation.base_url}/api/v1/lookup"
 
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.post(
-                url,
-                json={"locations": locations},
-                timeout=aiohttp.ClientTimeout(total=config.open_elevation.timeout)
-            ) as response:
-                response.raise_for_status()
-                return cast(dict[str, Any], await response.json())
-        except aiohttp.ClientError as e:
-            logger.error(f"Open-Elevation API request failed: {e}")
-            raise
-        except TimeoutError as e:
-            logger.error(f"Open-Elevation API request timed out: {e}")
-            raise
+    session = await get_session()
+    try:
+        async with session.post(
+            url,
+            json={"locations": locations},
+            timeout=aiohttp.ClientTimeout(total=config.open_elevation.timeout)
+        ) as response:
+            response.raise_for_status()
+            return cast(dict[str, Any], await response.json())
+    except aiohttp.ClientError as e:
+        logger.error(f"Open-Elevation API request failed: {e}")
+        raise
+    except TimeoutError as e:
+        logger.error(f"Open-Elevation API request timed out: {e}")
+        raise
 
 
+@cached("elevation", key_args=("lat", "lon"))
 async def get_elevation(lat: float, lon: float) -> dict[str, Any]:
     """Get elevation for a single point.
 

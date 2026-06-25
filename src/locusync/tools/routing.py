@@ -6,7 +6,9 @@ from typing import Any, cast
 
 import aiohttp
 
+from locusync.cache import cached
 from locusync.config import get_config
+from locusync.http import get_session
 from locusync.utils import (
     format_distance,
     format_duration,
@@ -67,7 +69,8 @@ async def _osrm_request(
 
     url = f"{config.osrm.base_url}/{service}/v1/{profile}/{coords_str}"
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         timeout=aiohttp.ClientTimeout(total=config.osrm.timeout)
@@ -76,6 +79,7 @@ async def _osrm_request(
         return cast(dict[str, Any], await response.json())
 
 
+@cached("route", key_args=("start_lat", "start_lon", "end_lat", "end_lon", "profile"))
 async def calculate_route(
     start_lat: float,
     start_lon: float,

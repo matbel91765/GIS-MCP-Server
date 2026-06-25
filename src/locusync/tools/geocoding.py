@@ -5,7 +5,9 @@ from typing import Any, cast
 
 import aiohttp
 
+from locusync.cache import cached
 from locusync.config import get_config
+from locusync.http import get_session
 from locusync.utils import (
     get_nominatim_limiter,
     make_error_response,
@@ -48,7 +50,8 @@ async def _nominatim_request(
         "Accept": "application/json",
     }
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         headers=headers,
@@ -85,7 +88,8 @@ async def _pelias_geocode(address: str) -> dict[str, Any]:
 
     headers = {"Accept": "application/json"}
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         headers=headers,
@@ -126,7 +130,8 @@ async def _pelias_reverse(lat: float, lon: float) -> dict[str, Any]:
 
     headers = {"Accept": "application/json"}
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         headers=headers,
@@ -136,6 +141,7 @@ async def _pelias_reverse(lat: float, lon: float) -> dict[str, Any]:
         return cast(dict[str, Any], await response.json())
 
 
+@cached("geocode", key_args=("address", "provider"))
 async def geocode_address(address: str, provider: str = "nominatim") -> dict[str, Any]:
     """Geocode an address to coordinates.
 
@@ -376,6 +382,7 @@ async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
         )
 
 
+@cached("reverse_geocode", key_args=("lat", "lon", "provider"))
 async def reverse_geocode_coords(
     lat: float, lon: float, provider: str = "nominatim"
 ) -> dict[str, Any]:

@@ -552,13 +552,44 @@ async def spatial_weights(
 
 
 def main() -> None:
-    """Run the MCP server."""
-    logger.info("Starting LocuSync Server...")
+    """Run the MCP server.
+
+    Transport is selected via ``LOCUSYNC_TRANSPORT`` (stdio by default for local
+    Claude Desktop use; ``http``/``sse`` for networked deployment).
+    """
     config = get_config()
+    server_cfg = config.server
+
+    logger.info("Starting LocuSync Server (transport=%s)...", server_cfg.transport)
     logger.info(f"Nominatim URL: {config.nominatim.base_url}")
     logger.info(f"OSRM URL: {config.osrm.base_url}")
     logger.info("Tools: Geocoding, Geometry, Routing, Files, Raster, Visualization, Statistics")
-    mcp.run()
+
+    transport = server_cfg.transport
+    if transport == "stdio":
+        mcp.run()
+        return
+
+    if transport not in ("http", "sse"):
+        raise ValueError(
+            f"Unsupported transport '{transport}'. Use 'stdio', 'http' or 'sse'."
+        )
+
+    # Defense-in-depth bearer auth for networked transports (on top of any
+    # reverse-proxy auth). Enabled only when a token is provided.
+    if server_cfg.auth_token:
+        from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+
+        mcp.auth = StaticTokenVerifier(
+            tokens={server_cfg.auth_token: {"client_id": "locusync", "scopes": []}}
+        )
+        logger.info("Bearer-token authentication enabled")
+    else:
+        logger.warning(
+            "No LOCUSYNC_AUTH_TOKEN set — relying on the upstream proxy for auth"
+        )
+
+    mcp.run(transport=transport, host=server_cfg.host, port=server_cfg.port)
 
 
 if __name__ == "__main__":

@@ -7,9 +7,21 @@ from typing import Any
 import geopandas as gpd
 
 from locusync.config import get_config
+from locusync.security import PathSecurityError, safe_path
 from locusync.utils import make_error_response, make_success_response
 
 logger = logging.getLogger(__name__)
+
+
+def _check_feature_count(count: int) -> str | None:
+    """Return an error message when a feature count exceeds the configured cap."""
+    max_features = get_config().max_features
+    if count > max_features:
+        return (
+            f"Too many features ({count}). Maximum allowed is {max_features}. "
+            "Reduce the input or pre-filter the data."
+        )
+    return None
 
 
 # Supported file extensions and their drivers
@@ -52,10 +64,11 @@ async def read_geo_file(
     Returns:
         GIS response with features as GeoJSON.
     """
-    # Validate file exists
-    path = Path(file_path)
-    if not path.exists():
-        return make_error_response(f"File not found: {file_path}")
+    # Resolve inside the sandbox (blocks path traversal) and ensure it exists.
+    try:
+        path = safe_path(file_path, must_exist=True)
+    except PathSecurityError as e:
+        return make_error_response(str(e))
 
     # Check file size
     config = get_config()
@@ -81,10 +94,14 @@ async def read_geo_file(
         if limit:
             read_kwargs["rows"] = limit
 
-        gdf = gpd.read_file(file_path, **read_kwargs)
+        gdf = gpd.read_file(str(path), **read_kwargs)
 
         if gdf.empty:
             return make_error_response("File contains no features")
+
+        # Guard against returning an unbounded number of features.
+        if (count_error := _check_feature_count(len(gdf))) is not None:
+            return make_error_response(count_error)
 
         # Convert to GeoJSON
         geojson = gdf.__geo_interface__
@@ -93,7 +110,7 @@ async def read_geo_file(
         layers = None
         try:
             import fiona
-            layers = fiona.listlayers(file_path)
+            layers = fiona.listlayers(str(path))
         except Exception:
             pass
 
@@ -172,6 +189,15 @@ async def write_geo_file(
     if not feature_list:
         return make_error_response("FeatureCollection contains no features")
 
+    if (count_error := _check_feature_count(len(feature_list))) is not None:
+        return make_error_response(count_error)
+
+    # Resolve the output path inside the sandbox (blocks writing outside it).
+    try:
+        out_path = safe_path(file_path)
+    except PathSecurityError as e:
+        return make_error_response(str(e))
+
     try:
         # Create GeoDataFrame from GeoJSON
         gdf = gpd.GeoDataFrame.from_features(feature_list)
@@ -185,17 +211,16 @@ async def write_geo_file(
                 gdf.set_crs("EPSG:4326", inplace=True)
 
         # Ensure parent directory exists
-        path = Path(file_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Write file
-        gdf.to_file(file_path, driver=driver)
+        gdf.to_file(str(out_path), driver=driver)
 
         # Get file info
-        file_size_mb = path.stat().st_size / (1024 * 1024)
+        file_size_mb = out_path.stat().st_size / (1024 * 1024)
 
         data = {
-            "file_path": str(path.absolute()),
+            "file_path": str(out_path),
             "feature_count": len(gdf),
             "driver": driver,
         }

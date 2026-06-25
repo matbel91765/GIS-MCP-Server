@@ -45,3 +45,7 @@ Thumbs.db
 *.tmp
 *.temp
 /tmp/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
