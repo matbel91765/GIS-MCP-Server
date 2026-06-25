@@ -26,7 +26,7 @@ try:
     import asyncpg
     HAS_ASYNCPG = True
 except ImportError:  # pragma: no cover - exercised only without the extra
-    asyncpg = None  # type: ignore
+    asyncpg = None
     HAS_ASYNCPG = False
     logger.info("asyncpg not available. PostGIS tools will be disabled.")
 

@@ -1,14 +1,15 @@
 """Tests for routing tools."""
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
 
 from locusync.tools.routing import (
-    calculate_route,
-    calculate_isochrone,
-    _normalize_profile,
-    _generate_sample_points,
     _destination_point,
+    _generate_sample_points,
+    _normalize_profile,
+    calculate_isochrone,
+    calculate_route,
 )
 
 

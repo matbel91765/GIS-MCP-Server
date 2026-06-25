@@ -1,6 +1,7 @@
 """Tests for geometry tools."""
 
 import pytest
+
 from locusync.tools.geometry import (
     calculate_buffer,
     calculate_distance,

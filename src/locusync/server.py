@@ -1,7 +1,7 @@
 """LocuSync Server - Main entry point."""
 
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, cast
 
 from fastmcp import FastMCP
 from pydantic import Field
@@ -613,7 +613,11 @@ def main() -> None:
             "No LOCUSYNC_AUTH_TOKEN set — relying on the upstream proxy for auth"
         )
 
-    mcp.run(transport=transport, host=server_cfg.host, port=server_cfg.port)
+    mcp.run(
+        transport=cast(Literal["http", "sse"], transport),
+        host=server_cfg.host,
+        port=server_cfg.port,
+    )
 
 
 if __name__ == "__main__":

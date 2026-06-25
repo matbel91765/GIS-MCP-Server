@@ -3,8 +3,9 @@
 Note: These tests mock the Open-Elevation API requests.
 """
 
-import pytest
 from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from locusync.tools.elevation import get_elevation, get_elevation_profile
 

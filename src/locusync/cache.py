@@ -17,8 +17,8 @@ import json
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, ParamSpec, TypeVar, cast
 
 logger = logging.getLogger(__name__)
 
@@ -104,12 +104,16 @@ def reset_cache() -> None:
     _cache = None
 
 
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
 def cached(
     namespace: str,
     *,
     key_args: Sequence[str] | None = None,
     ttl: float | None = None,
-) -> Callable[..., Any]:
+) -> Callable[[Callable[P, Awaitable[T]]], Callable[P, Awaitable[T]]]:
     """Decorator caching the result of an async tool function.
 
     Only responses with ``success is True`` are cached, so transient errors are
@@ -117,11 +121,11 @@ def cached(
     (``key_args``) or from all arguments when omitted.
     """
 
-    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+    def decorator(func: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
         signature = inspect.signature(func)
 
         @functools.wraps(func)
-        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
             cache = get_cache()
             if cache is None:
                 return await func(*args, **kwargs)
@@ -135,7 +139,7 @@ def cached(
             key = make_key(namespace, **params)
             hit = await cache.get(key)
             if hit is not None:
-                return hit
+                return cast(T, hit)
 
             result = await func(*args, **kwargs)
             if isinstance(result, dict) and result.get("success"):

@@ -3,14 +3,13 @@
 import json
 import os
 import tempfile
-from pathlib import Path
 
 import pytest
 
 from locusync.tools.files import (
+    _get_driver_for_path,
     read_geo_file,
     write_geo_file,
-    _get_driver_for_path,
 )
 
 

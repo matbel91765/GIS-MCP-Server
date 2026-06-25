@@ -1,6 +1,5 @@
 """Tests for utility functions."""
 
-import pytest
 from locusync.utils import (
     format_distance,
     format_duration,
