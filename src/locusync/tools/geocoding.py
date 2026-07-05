@@ -304,11 +304,17 @@ async def geocode_address(address: str, provider: str = "nominatim") -> dict[str
         )
 
 
+BATCH_GEOCODE_LIMIT = 25
+
+
 async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
-    """Batch geocode multiple addresses with rate limiting.
+    """Batch geocode multiple addresses with rate limiting and deduplication.
+
+    Duplicate addresses are geocoded only once (and repeats hit the result
+    cache), so a batch of 25 with many repeats stays cheap.
 
     Args:
-        addresses: List of address strings to geocode (max 10).
+        addresses: List of address strings to geocode (max 25).
 
     Returns:
         GIS response with results for all addresses.
@@ -320,41 +326,35 @@ async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
     if not isinstance(addresses, list):
         return make_error_response("Addresses must be provided as a list")
 
-    if len(addresses) > 10:
+    if len(addresses) > BATCH_GEOCODE_LIMIT:
         return make_error_response(
-            f"Too many addresses: {len(addresses)}. Maximum is 10 to respect rate limits."
+            f"Too many addresses: {len(addresses)}. "
+            f"Maximum is {BATCH_GEOCODE_LIMIT} to respect rate limits."
         )
 
+    # Geocode each distinct address once; map normalized key -> result.
+    unique_results: dict[str, dict[str, Any]] = {}
+    for address in addresses:
+        key = (address or "").strip().lower()
+        if key in unique_results:
+            continue
+        try:
+            unique_results[key] = await geocode_address(address)
+        except Exception as e:
+            logger.exception(f"Unexpected error processing address '{address}': {e}")
+            unique_results[key] = make_error_response(f"Processing failed: {str(e)}")
+
+    # Reassemble per original index, preserving order and duplicates.
     results = []
     success_count = 0
     failure_count = 0
-
-    # Process each address with rate limiting
     for idx, address in enumerate(addresses):
-        try:
-            result = await geocode_address(address)
-
-            # Track success/failure
-            if result["success"]:
-                success_count += 1
-            else:
-                failure_count += 1
-
-            # Add the result with the original address
-            results.append({
-                "index": idx,
-                "address": address,
-                "result": result
-            })
-
-        except Exception as e:
-            logger.exception(f"Unexpected error processing address '{address}': {e}")
+        result = unique_results[(address or "").strip().lower()]
+        if result["success"]:
+            success_count += 1
+        else:
             failure_count += 1
-            results.append({
-                "index": idx,
-                "address": address,
-                "result": make_error_response(f"Processing failed: {str(e)}")
-            })
+        results.append({"index": idx, "address": address, "result": result})
 
     # Build response
     data = {
@@ -362,7 +362,8 @@ async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
         "summary": {
             "total": len(addresses),
             "successful": success_count,
-            "failed": failure_count
+            "failed": failure_count,
+            "unique_geocoded": len(unique_results),
         }
     }
 
