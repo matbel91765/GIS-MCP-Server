@@ -4,9 +4,11 @@ import logging
 from typing import Annotated, Any, Literal, cast
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 from pydantic import Field
 
 from locusync.config import get_config
+from locusync.metrics import metrics, render_prometheus
 
 # Import all tool implementations
 from locusync.tools.elevation import get_elevation, get_elevation_profile
@@ -130,6 +132,59 @@ logger = logging.getLogger(__name__)
 
 # Initialize FastMCP server
 mcp = FastMCP("LocuSync Server")
+
+
+# =============================================================================
+# OBSERVABILITY
+# =============================================================================
+
+class MetricsMiddleware(Middleware):  # type: ignore[misc]
+    """Record call count, errors and latency for every tool invocation."""
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        import time
+
+        name = getattr(getattr(context, "message", None), "name", "unknown")
+        start = time.perf_counter()
+        is_error = False
+        try:
+            result = await call_next(context)
+            if getattr(result, "isError", False):
+                is_error = True
+            return result
+        except Exception:
+            is_error = True
+            raise
+        finally:
+            metrics.record(name, time.perf_counter() - start, is_error=is_error)
+
+
+mcp.add_middleware(MetricsMiddleware())
+
+@mcp.custom_route("/metrics", methods=["GET"])
+async def metrics_endpoint(request: Any) -> Any:
+    """Prometheus scrape endpoint (HTTP transport). Unauthenticated by design."""
+    from starlette.responses import PlainTextResponse
+
+    return PlainTextResponse(render_prometheus(), media_type="text/plain; version=0.0.4")
+
+
+@mcp.tool()
+async def health() -> dict[str, Any]:
+    """Return server health: per-tool metrics and cache statistics."""
+    from locusync.cache import get_cache
+
+    cache = get_cache()
+    return {
+        "success": True,
+        "data": {
+            "status": "ok",
+            "metrics": metrics.snapshot(),
+            "cache": cache.stats() if cache is not None else {"enabled": False},
+        },
+        "metadata": {"source": "locusync"},
+        "error": None,
+    }
 
 
 # =============================================================================
