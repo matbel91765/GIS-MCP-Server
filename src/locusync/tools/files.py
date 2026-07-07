@@ -1,17 +1,50 @@
 """File I/O tools for GIS MCP Server."""
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import geopandas as gpd
 
 from locusync.config import get_config
-from locusync.security import PathSecurityError, safe_path
+from locusync.security import PathSecurityError, get_workspace_root, safe_path
 from locusync.utils import make_error_response, make_success_response
 
 logger = logging.getLogger(__name__)
+
+# Number of features kept inline as a preview when a result is offloaded to disk.
+OFFLOAD_SAMPLE_SIZE = 10
+
+
+async def _offload_large_features(data: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Write oversized FeatureCollections to the sandbox, return a handle + sample.
+
+    Keeps the LLM response small: if ``data["features"]`` exceeds
+    ``max_inline_features``, the full collection is written to
+    ``<workspace>/results/<kind>_<uuid>.geojson`` and the inline payload is
+    replaced by a short preview plus ``output_file``/``total_features``.
+    """
+    features = data.get("features")
+    threshold = get_config().max_inline_features
+    if not isinstance(features, list) or len(features) <= threshold:
+        return data
+
+    results_dir = get_workspace_root() / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    out_path = results_dir / f"{kind}_{uuid4().hex}.geojson"
+    fc = {"type": "FeatureCollection", "features": features}
+    await asyncio.to_thread(out_path.write_text, json.dumps(fc))
+
+    reduced = dict(data)
+    reduced["features"] = features[:OFFLOAD_SAMPLE_SIZE]
+    reduced["truncated"] = True
+    reduced["total_features"] = len(features)
+    reduced["sample_size"] = min(OFFLOAD_SAMPLE_SIZE, len(features))
+    reduced["output_file"] = str(out_path)
+    return reduced
 
 
 def _check_feature_count(count: int) -> str | None:
@@ -151,6 +184,7 @@ async def read_geo_file(
             "bounds": list(gdf.total_bounds) if not gdf.empty else None,
         }
 
+        data = await _offload_large_features(data, "read")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -313,6 +347,7 @@ async def spatial_join(
             "columns": list(result.columns),
         }
 
+        data = await _offload_large_features(data, "join")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -376,6 +411,7 @@ async def clip_features(
             "bounds": list(result.total_bounds),
         }
 
+        data = await _offload_large_features(data, "clip")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -439,6 +475,7 @@ async def dissolve_features(
             "aggfunc": str(aggfunc),
         }
 
+        data = await _offload_large_features(data, "dissolve")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -507,6 +544,7 @@ async def overlay_features(
             "columns": list(result.columns),
         }
 
+        data = await _offload_large_features(data, "overlay")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -566,6 +604,7 @@ async def merge_features(
             "columns": list(result.columns),
         }
 
+        data = await _offload_large_features(data, "merge")
         return make_success_response(data, metadata)
 
     except Exception as e:

@@ -89,6 +89,9 @@ class Config:
     workdir: str = "/tmp/locusync"
     # Hard cap on feature count for in-memory geometry operations (DoS guard).
     max_features: int = 50000
+    # Above this many features, results are written to a file (handle + sample
+    # returned) instead of inlined, to protect the LLM context window.
+    max_inline_features: int = 1000
     # Optional PostGIS DSN (postgresql://...) enabling the SQL spatial tools.
     postgis_dsn: str = ""
 
@@ -135,6 +138,8 @@ class Config:
             config.workdir = workdir
         if max_features := os.getenv("LOCUSYNC_MAX_FEATURES"):
             config.max_features = int(max_features)
+        if max_inline := os.getenv("LOCUSYNC_MAX_INLINE_FEATURES"):
+            config.max_inline_features = int(max_inline)
         if postgis_dsn := os.getenv("POSTGIS_DSN"):
             config.postgis_dsn = postgis_dsn
 
