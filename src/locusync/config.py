@@ -51,11 +51,14 @@ class OpenElevationConfig:
 
 @dataclass
 class CacheConfig:
-    """Configuration for the in-process result cache."""
+    """Configuration for the result cache."""
 
     enabled: bool = True
     ttl: float = 86400.0  # 24h — geocoding/routing/elevation are stable
     maxsize: int = 2048
+    # Optional Redis URL for a shared/persistent cache (falls back to in-process
+    # when empty or when the redis package is unavailable).
+    redis_url: str = ""
 
 
 @dataclass
@@ -150,6 +153,8 @@ class Config:
             config.cache.ttl = float(ttl)
         if maxsize := os.getenv("LOCUSYNC_CACHE_MAXSIZE"):
             config.cache.maxsize = int(maxsize)
+        if redis_url := os.getenv("LOCUSYNC_REDIS_URL"):
+            config.cache.redis_url = redis_url
 
         # Server/transport overrides
         if transport := os.getenv("LOCUSYNC_TRANSPORT"):

@@ -81,11 +81,61 @@ class TTLCache:
         }
 
 
-_cache: TTLCache | None = None
+class RedisCache:
+    """Shared/persistent cache backed by Redis (same interface as TTLCache).
+
+    Values are JSON-serialized; each key gets a TTL. Hit/miss counters are
+    process-local (approximate across replicas).
+    """
+
+    def __init__(self, url: str, ttl: float = 86400.0, client: Any = None):
+        self.ttl = ttl
+        self.prefix = "locusync:"
+        self.hits = 0
+        self.misses = 0
+        if client is not None:
+            self._redis = client
+        else:  # pragma: no cover - requires the redis package + a server
+            import redis.asyncio as aioredis
+
+            self._redis = aioredis.from_url(url)
+
+    async def get(self, key: str) -> Any | None:
+        raw = await self._redis.get(self.prefix + key)
+        if raw is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return json.loads(raw)
+
+    async def set(self, key: str, value: Any, ttl: float | None = None) -> None:
+        effective_ttl = self.ttl if ttl is None else ttl
+        await self._redis.set(
+            self.prefix + key, json.dumps(value), ex=int(effective_ttl)
+        )
+
+    async def clear(self) -> None:  # pragma: no cover - destructive, rarely used
+        await self._redis.flushdb()
+
+    def stats(self) -> dict[str, Any]:
+        total = self.hits + self.misses
+        return {
+            "backend": "redis",
+            "hits": self.hits,
+            "misses": self.misses,
+            "hit_rate": round(self.hits / total, 3) if total else 0.0,
+        }
 
 
-def get_cache() -> TTLCache | None:
-    """Return the global cache, or ``None`` when caching is disabled."""
+_cache: "TTLCache | RedisCache | None" = None
+
+
+def get_cache() -> "TTLCache | RedisCache | None":
+    """Return the global cache, or ``None`` when caching is disabled.
+
+    Uses Redis when ``cache.redis_url`` is set and the ``redis`` package is
+    importable; otherwise an in-process TTL/LRU cache.
+    """
     global _cache
     # Imported lazily to avoid a circular import at module load time.
     from locusync.config import get_config
@@ -94,7 +144,15 @@ def get_cache() -> TTLCache | None:
     if not cache_cfg.enabled:
         return None
     if _cache is None:
-        _cache = TTLCache(maxsize=cache_cfg.maxsize, ttl=cache_cfg.ttl)
+        if cache_cfg.redis_url:
+            try:
+                _cache = RedisCache(cache_cfg.redis_url, ttl=cache_cfg.ttl)
+                logger.info("Using Redis cache backend")
+            except Exception as e:  # pragma: no cover - import/connection failure
+                logger.warning(f"Redis cache unavailable ({e}); using in-process cache")
+                _cache = TTLCache(maxsize=cache_cfg.maxsize, ttl=cache_cfg.ttl)
+        else:
+            _cache = TTLCache(maxsize=cache_cfg.maxsize, ttl=cache_cfg.ttl)
     return _cache
 
 
