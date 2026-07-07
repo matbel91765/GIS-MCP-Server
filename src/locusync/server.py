@@ -29,7 +29,16 @@ from locusync.tools.files import (
 from locusync.tools.files import (
     spatial_join as _spatial_join,
 )
-from locusync.tools.geocoding import geocode_address, reverse_geocode_coords
+from locusync.tools.geocoding import (
+    batch_geocode as _batch_geocode,
+)
+from locusync.tools.geocoding import (
+    batch_reverse_geocode as _batch_reverse_geocode,
+)
+from locusync.tools.geocoding import (
+    geocode_address,
+    reverse_geocode_coords,
+)
 from locusync.tools.geometry import (
     calculate_area as _calculate_area,
 )
@@ -85,7 +94,11 @@ from locusync.tools.raster import (
 from locusync.tools.raster import (
     zonal_statistics as _zonal_statistics,
 )
-from locusync.tools.routing import calculate_isochrone, calculate_route
+from locusync.tools.routing import (
+    calculate_distance_matrix,
+    calculate_isochrone,
+    calculate_route,
+)
 from locusync.tools.statistics import (
     calculate_getis_ord as _calculate_getis_ord,
 )
@@ -138,6 +151,24 @@ async def reverse_geocode(
 ) -> dict[str, Any]:
     """Convert coordinates to an address (reverse geocoding)."""
     return await reverse_geocode_coords(lat, lon)
+
+
+@mcp.tool()
+async def batch_geocode(
+    addresses: Annotated[list[str], Field(description="Addresses to geocode (max 25)")]
+) -> dict[str, Any]:
+    """Geocode many addresses at once (deduplicated, rate-limited)."""
+    return await _batch_geocode(addresses)
+
+
+@mcp.tool()
+async def batch_reverse_geocode(
+    coordinates: Annotated[
+        list[list[float]], Field(description="[lat, lon] pairs to reverse geocode (max 25)")
+    ]
+) -> dict[str, Any]:
+    """Reverse geocode many [lat, lon] pairs at once (deduplicated, rate-limited)."""
+    return await _batch_reverse_geocode(coordinates)
 
 
 # =============================================================================
@@ -294,6 +325,17 @@ async def isochrone(
 ) -> dict[str, Any]:
     """Calculate an isochrone (area reachable within a time limit)."""
     return await calculate_isochrone(lat, lon, time_minutes, profile)
+
+
+@mcp.tool()
+async def distance_matrix(
+    points: Annotated[
+        list[list[float]], Field(description="[lat, lon] pairs, 2 to 25 points")
+    ],
+    profile: Annotated[str, Field(description="Profile: driving/walking/cycling")] = "driving"
+) -> dict[str, Any]:
+    """Compute a full duration+distance matrix between points (OSRM table)."""
+    return await calculate_distance_matrix(points, profile)
 
 
 # =============================================================================

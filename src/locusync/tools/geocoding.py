@@ -558,3 +558,69 @@ async def reverse_geocode_coords(
             f"Reverse geocoding failed: {str(e)}",
             metadata={"source": provider}
         )
+
+
+BATCH_REVERSE_LIMIT = 25
+
+
+async def batch_reverse_geocode(coordinates: list[list[float]]) -> dict[str, Any]:
+    """Reverse geocode multiple coordinates with rate limiting and deduplication.
+
+    Args:
+        coordinates: List of [lat, lon] pairs (max 25).
+
+    Returns:
+        GIS response with an address result per input coordinate.
+    """
+    if not coordinates:
+        return make_error_response("Coordinate list cannot be empty")
+    if not isinstance(coordinates, list):
+        return make_error_response("Coordinates must be provided as a list")
+    if len(coordinates) > BATCH_REVERSE_LIMIT:
+        return make_error_response(
+            f"Too many coordinates: {len(coordinates)}. "
+            f"Maximum is {BATCH_REVERSE_LIMIT} to respect rate limits."
+        )
+
+    unique_results: dict[tuple[float, float], dict[str, Any]] = {}
+    for i, pt in enumerate(coordinates):
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            return make_error_response(f"Coordinate {i} must be a [lat, lon] pair")
+        key = (round(float(pt[0]), 6), round(float(pt[1]), 6))
+        if key in unique_results:
+            continue
+        try:
+            unique_results[key] = await reverse_geocode_coords(pt[0], pt[1])
+        except Exception as e:
+            logger.exception(f"Unexpected error reverse geocoding {pt}: {e}")
+            unique_results[key] = make_error_response(f"Processing failed: {str(e)}")
+
+    results = []
+    success_count = 0
+    failure_count = 0
+    for idx, pt in enumerate(coordinates):
+        key = (round(float(pt[0]), 6), round(float(pt[1]), 6))
+        result = unique_results[key]
+        if result["success"]:
+            success_count += 1
+        else:
+            failure_count += 1
+        results.append({"index": idx, "coordinate": list(pt), "result": result})
+
+    data = {
+        "results": results,
+        "summary": {
+            "total": len(coordinates),
+            "successful": success_count,
+            "failed": failure_count,
+            "unique_geocoded": len(unique_results),
+        },
+    }
+    metadata = {"source": "nominatim", "batch_size": len(coordinates), "rate_limited": True}
+
+    if success_count > 0:
+        return make_success_response(data, metadata)
+    return make_error_response(
+        "All coordinates failed to reverse geocode",
+        metadata={**metadata, "results": results},
+    )
