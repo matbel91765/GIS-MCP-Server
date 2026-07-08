@@ -1,12 +1,14 @@
 """LocuSync Server - Main entry point."""
 
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, cast
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 from pydantic import Field
 
 from locusync.config import get_config
+from locusync.metrics import metrics, render_prometheus
 
 # Import all tool implementations
 from locusync.tools.elevation import get_elevation, get_elevation_profile
@@ -29,7 +31,16 @@ from locusync.tools.files import (
 from locusync.tools.files import (
     spatial_join as _spatial_join,
 )
-from locusync.tools.geocoding import geocode_address, reverse_geocode_coords
+from locusync.tools.geocoding import (
+    batch_geocode as _batch_geocode,
+)
+from locusync.tools.geocoding import (
+    batch_reverse_geocode as _batch_reverse_geocode,
+)
+from locusync.tools.geocoding import (
+    geocode_address,
+    reverse_geocode_coords,
+)
 from locusync.tools.geometry import (
     calculate_area as _calculate_area,
 )
@@ -63,6 +74,7 @@ from locusync.tools.geometry import (
 from locusync.tools.geometry import (
     validate_geometry as _validate_geometry,
 )
+from locusync.tools.postgis import list_spatial_tables, run_spatial_query
 from locusync.tools.raster import (
     calculate_hillshade as _calculate_hillshade,
 )
@@ -84,7 +96,11 @@ from locusync.tools.raster import (
 from locusync.tools.raster import (
     zonal_statistics as _zonal_statistics,
 )
-from locusync.tools.routing import calculate_isochrone, calculate_route
+from locusync.tools.routing import (
+    calculate_distance_matrix,
+    calculate_isochrone,
+    calculate_route,
+)
 from locusync.tools.statistics import (
     calculate_getis_ord as _calculate_getis_ord,
 )
@@ -119,6 +135,59 @@ mcp = FastMCP("LocuSync Server")
 
 
 # =============================================================================
+# OBSERVABILITY
+# =============================================================================
+
+class MetricsMiddleware(Middleware):  # type: ignore[misc]
+    """Record call count, errors and latency for every tool invocation."""
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        import time
+
+        name = getattr(getattr(context, "message", None), "name", "unknown")
+        start = time.perf_counter()
+        is_error = False
+        try:
+            result = await call_next(context)
+            if getattr(result, "isError", False):
+                is_error = True
+            return result
+        except Exception:
+            is_error = True
+            raise
+        finally:
+            metrics.record(name, time.perf_counter() - start, is_error=is_error)
+
+
+mcp.add_middleware(MetricsMiddleware())
+
+@mcp.custom_route("/metrics", methods=["GET"])
+async def metrics_endpoint(request: Any) -> Any:
+    """Prometheus scrape endpoint (HTTP transport). Unauthenticated by design."""
+    from starlette.responses import PlainTextResponse
+
+    return PlainTextResponse(render_prometheus(), media_type="text/plain; version=0.0.4")
+
+
+@mcp.tool()
+async def health() -> dict[str, Any]:
+    """Return server health: per-tool metrics and cache statistics."""
+    from locusync.cache import get_cache
+
+    cache = get_cache()
+    return {
+        "success": True,
+        "data": {
+            "status": "ok",
+            "metrics": metrics.snapshot(),
+            "cache": cache.stats() if cache is not None else {"enabled": False},
+        },
+        "metadata": {"source": "locusync"},
+        "error": None,
+    }
+
+
+# =============================================================================
 # GEOCODING TOOLS
 # =============================================================================
 
@@ -137,6 +206,24 @@ async def reverse_geocode(
 ) -> dict[str, Any]:
     """Convert coordinates to an address (reverse geocoding)."""
     return await reverse_geocode_coords(lat, lon)
+
+
+@mcp.tool()
+async def batch_geocode(
+    addresses: Annotated[list[str], Field(description="Addresses to geocode (max 25)")]
+) -> dict[str, Any]:
+    """Geocode many addresses at once (deduplicated, rate-limited)."""
+    return await _batch_geocode(addresses)
+
+
+@mcp.tool()
+async def batch_reverse_geocode(
+    coordinates: Annotated[
+        list[list[float]], Field(description="[lat, lon] pairs to reverse geocode (max 25)")
+    ]
+) -> dict[str, Any]:
+    """Reverse geocode many [lat, lon] pairs at once (deduplicated, rate-limited)."""
+    return await _batch_reverse_geocode(coordinates)
 
 
 # =============================================================================
@@ -293,6 +380,17 @@ async def isochrone(
 ) -> dict[str, Any]:
     """Calculate an isochrone (area reachable within a time limit)."""
     return await calculate_isochrone(lat, lon, time_minutes, profile)
+
+
+@mcp.tool()
+async def distance_matrix(
+    points: Annotated[
+        list[list[float]], Field(description="[lat, lon] pairs, 2 to 25 points")
+    ],
+    profile: Annotated[str, Field(description="Profile: driving/walking/cycling")] = "driving"
+) -> dict[str, Any]:
+    """Compute a full duration+distance matrix between points (OSRM table)."""
+    return await calculate_distance_matrix(points, profile)
 
 
 # =============================================================================
@@ -551,14 +649,72 @@ async def spatial_weights(
     return await _create_spatial_weights(features, weight_type, k)
 
 
+# =============================================================================
+# POSTGIS TOOLS
+# =============================================================================
+
+@mcp.tool()
+async def postgis_query(
+    sql: Annotated[str, Field(description="Read-only SELECT/WITH spatial SQL query")],
+    limit: Annotated[int, Field(description="Max rows to return (capped at 10000)")] = 1000,
+) -> dict[str, Any]:
+    """Run a read-only spatial SQL query against PostGIS.
+
+    Wrap geometry columns in ST_AsGeoJSON(geom) to get GeoJSON back. Requires
+    POSTGIS_DSN to be configured and the '.[postgis]' extra installed.
+    """
+    return await run_spatial_query(sql, limit)
+
+
+@mcp.tool()
+async def postgis_tables() -> dict[str, Any]:
+    """List spatial tables registered in the PostGIS geometry_columns view."""
+    return await list_spatial_tables()
+
+
 def main() -> None:
-    """Run the MCP server."""
-    logger.info("Starting LocuSync Server...")
+    """Run the MCP server.
+
+    Transport is selected via ``LOCUSYNC_TRANSPORT`` (stdio by default for local
+    Claude Desktop use; ``http``/``sse`` for networked deployment).
+    """
     config = get_config()
+    server_cfg = config.server
+
+    logger.info("Starting LocuSync Server (transport=%s)...", server_cfg.transport)
     logger.info(f"Nominatim URL: {config.nominatim.base_url}")
     logger.info(f"OSRM URL: {config.osrm.base_url}")
     logger.info("Tools: Geocoding, Geometry, Routing, Files, Raster, Visualization, Statistics")
-    mcp.run()
+
+    transport = server_cfg.transport
+    if transport == "stdio":
+        mcp.run()
+        return
+
+    if transport not in ("http", "sse"):
+        raise ValueError(
+            f"Unsupported transport '{transport}'. Use 'stdio', 'http' or 'sse'."
+        )
+
+    # Defense-in-depth bearer auth for networked transports (on top of any
+    # reverse-proxy auth). Enabled only when a token is provided.
+    if server_cfg.auth_token:
+        from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+
+        mcp.auth = StaticTokenVerifier(
+            tokens={server_cfg.auth_token: {"client_id": "locusync", "scopes": []}}
+        )
+        logger.info("Bearer-token authentication enabled")
+    else:
+        logger.warning(
+            "No LOCUSYNC_AUTH_TOKEN set — relying on the upstream proxy for auth"
+        )
+
+    mcp.run(
+        transport=cast(Literal["http", "sse"], transport),
+        host=server_cfg.host,
+        port=server_cfg.port,
+    )
 
 
 if __name__ == "__main__":

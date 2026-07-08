@@ -6,7 +6,9 @@ from typing import Any, cast
 
 import aiohttp
 
+from locusync.cache import cached
 from locusync.config import get_config
+from locusync.http import get_session
 from locusync.utils import (
     format_distance,
     format_duration,
@@ -67,7 +69,8 @@ async def _osrm_request(
 
     url = f"{config.osrm.base_url}/{service}/v1/{profile}/{coords_str}"
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         timeout=aiohttp.ClientTimeout(total=config.osrm.timeout)
@@ -76,6 +79,7 @@ async def _osrm_request(
         return cast(dict[str, Any], await response.json())
 
 
+@cached("route", key_args=("start_lat", "start_lon", "end_lat", "end_lon", "profile"))
 async def calculate_route(
     start_lat: float,
     start_lon: float,
@@ -182,6 +186,81 @@ async def calculate_route(
             f"Routing failed: {str(e)}",
             metadata={"source": "osrm"}
         )
+
+
+MATRIX_MAX_POINTS = 25
+
+
+@cached("distance_matrix", key_args=("points", "profile"))
+async def calculate_distance_matrix(
+    points: list[list[float]],
+    profile: str = "driving"
+) -> dict[str, Any]:
+    """Compute a full duration+distance matrix between points (OSRM table service).
+
+    Args:
+        points: List of [lat, lon] pairs (2 to 25 points).
+        profile: Routing profile (driving, walking, cycling).
+
+    Returns:
+        GIS response with durations (s) and distances (m) matrices.
+    """
+    if not isinstance(points, list) or len(points) < 2:
+        return make_error_response("At least 2 points are required")
+    if len(points) > MATRIX_MAX_POINTS:
+        return make_error_response(
+            f"Too many points ({len(points)}). Maximum is {MATRIX_MAX_POINTS}."
+        )
+
+    for i, pt in enumerate(points):
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            return make_error_response(f"Point {i} must be a [lat, lon] pair")
+        is_valid, error = validate_coordinates(pt[0], pt[1])
+        if not is_valid:
+            return make_error_response(f"Invalid point {i}: {error}")
+
+    normalized_profile = _normalize_profile(profile)
+    if not normalized_profile:
+        return make_error_response(
+            f"Invalid profile '{profile}'. Use 'driving', 'walking', or 'cycling'."
+        )
+
+    try:
+        coordinates = [(lon, lat) for lat, lon in points]
+
+        async def do_request() -> dict[str, Any]:
+            return await _osrm_request(
+                "table",
+                coordinates,
+                profile="driving",  # OSRM demo only serves the driving profile
+                annotations="duration,distance",
+            )
+
+        result = await retry_async(do_request, max_retries=2)
+
+        if result.get("code") != "Ok":
+            return make_error_response(
+                f"Distance matrix failed: {result.get('message', 'Unknown error')}",
+                metadata={"osrm_code": result.get("code")},
+            )
+
+        data = {
+            "durations_seconds": result.get("durations"),
+            "distances_meters": result.get("distances"),
+            "point_count": len(points),
+        }
+        metadata = {"source": "osrm", "profile": profile, "annotations": ["duration", "distance"]}
+        return make_success_response(data, metadata)
+
+    except aiohttp.ClientError as e:
+        logger.error(f"Network error during distance matrix: {e}")
+        return make_error_response(
+            f"Network error: Unable to reach routing service. {str(e)}",
+            metadata={"source": "osrm"},
+        )
+    except Exception as e:
+        logger.exception(f"Unexpected error during distance matrix: {e}")
+        return make_error_response(f"Distance matrix failed: {str(e)}", metadata={"source": "osrm"})
 
 
 async def calculate_isochrone(

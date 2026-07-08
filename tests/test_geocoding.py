@@ -193,13 +193,13 @@ class TestBatchGeocode:
 
     @pytest.mark.asyncio
     async def test_batch_geocode_too_many_addresses(self):
-        """Test batch geocoding with more than 10 addresses."""
-        addresses = [f"Address {i}" for i in range(11)]
+        """Test batch geocoding beyond the batch limit is rejected."""
+        addresses = [f"Address {i}" for i in range(26)]
         result = await batch_geocode(addresses)
 
         assert result["success"] is False
         assert "too many" in result["error"].lower()
-        assert "10" in result["error"]
+        assert "25" in result["error"]
 
     @pytest.mark.asyncio
     async def test_batch_geocode_valid_addresses(self):
@@ -262,6 +262,27 @@ class TestBatchGeocode:
             assert first_result["address"] == "Paris, France"
             assert first_result["result"]["success"] is True
             assert first_result["result"]["data"]["lat"] == 48.8566
+
+    @pytest.mark.asyncio
+    async def test_batch_geocode_deduplicates(self):
+        """Duplicate addresses are geocoded only once but returned per index."""
+        addresses = ["Paris, France", "Paris, France", "paris, france  "]
+        mock_response = [{
+            "lat": "48.8566", "lon": "2.3522",
+            "display_name": "Paris, France", "type": "city", "class": "place",
+            "importance": 0.9,
+        }]
+
+        with patch("locusync.tools.geocoding._nominatim_request", new_callable=AsyncMock) as mock:
+            mock.return_value = mock_response
+            result = await batch_geocode(addresses)
+
+            assert result["success"] is True
+            assert result["data"]["summary"]["total"] == 3
+            assert result["data"]["summary"]["successful"] == 3
+            assert result["data"]["summary"]["unique_geocoded"] == 1
+            # Only one upstream call despite three (equivalent) addresses.
+            assert mock.call_count == 1
 
     @pytest.mark.asyncio
     async def test_batch_geocode_partial_failures(self):

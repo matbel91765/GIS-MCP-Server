@@ -3,14 +3,13 @@
 import json
 import os
 import tempfile
-from pathlib import Path
 
 import pytest
 
 from locusync.tools.files import (
+    _get_driver_for_path,
     read_geo_file,
     write_geo_file,
-    _get_driver_for_path,
 )
 
 
@@ -44,8 +43,9 @@ class TestReadGeoFile:
 
     @pytest.mark.asyncio
     async def test_file_not_found(self):
-        """Test reading non-existent file."""
-        result = await read_geo_file("/nonexistent/path/file.geojson")
+        """Test reading a non-existent file inside the workspace."""
+        missing = os.path.join(tempfile.gettempdir(), "locusync_does_not_exist.geojson")
+        result = await read_geo_file(missing)
         assert result["success"] is False
         assert "not found" in result["error"].lower()
 

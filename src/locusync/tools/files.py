@@ -1,15 +1,61 @@
 """File I/O tools for GIS MCP Server."""
 
+import asyncio
+import json
 import logging
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import geopandas as gpd
 
 from locusync.config import get_config
+from locusync.security import PathSecurityError, get_workspace_root, safe_path
 from locusync.utils import make_error_response, make_success_response
 
 logger = logging.getLogger(__name__)
+
+# Number of features kept inline as a preview when a result is offloaded to disk.
+OFFLOAD_SAMPLE_SIZE = 10
+
+
+async def _offload_large_features(data: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Write oversized FeatureCollections to the sandbox, return a handle + sample.
+
+    Keeps the LLM response small: if ``data["features"]`` exceeds
+    ``max_inline_features``, the full collection is written to
+    ``<workspace>/results/<kind>_<uuid>.geojson`` and the inline payload is
+    replaced by a short preview plus ``output_file``/``total_features``.
+    """
+    features = data.get("features")
+    threshold = get_config().max_inline_features
+    if not isinstance(features, list) or len(features) <= threshold:
+        return data
+
+    results_dir = get_workspace_root() / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    out_path = results_dir / f"{kind}_{uuid4().hex}.geojson"
+    fc = {"type": "FeatureCollection", "features": features}
+    await asyncio.to_thread(out_path.write_text, json.dumps(fc))
+
+    reduced = dict(data)
+    reduced["features"] = features[:OFFLOAD_SAMPLE_SIZE]
+    reduced["truncated"] = True
+    reduced["total_features"] = len(features)
+    reduced["sample_size"] = min(OFFLOAD_SAMPLE_SIZE, len(features))
+    reduced["output_file"] = str(out_path)
+    return reduced
+
+
+def _check_feature_count(count: int) -> str | None:
+    """Return an error message when a feature count exceeds the configured cap."""
+    max_features = get_config().max_features
+    if count > max_features:
+        return (
+            f"Too many features ({count}). Maximum allowed is {max_features}. "
+            "Reduce the input or pre-filter the data."
+        )
+    return None
 
 
 # Supported file extensions and their drivers
@@ -52,10 +98,11 @@ async def read_geo_file(
     Returns:
         GIS response with features as GeoJSON.
     """
-    # Validate file exists
-    path = Path(file_path)
-    if not path.exists():
-        return make_error_response(f"File not found: {file_path}")
+    # Resolve inside the sandbox (blocks path traversal) and ensure it exists.
+    try:
+        path = safe_path(file_path, must_exist=True)
+    except PathSecurityError as e:
+        return make_error_response(str(e))
 
     # Check file size
     config = get_config()
@@ -81,10 +128,15 @@ async def read_geo_file(
         if limit:
             read_kwargs["rows"] = limit
 
-        gdf = gpd.read_file(file_path, **read_kwargs)
+        # Offload blocking I/O+parse off the event loop.
+        gdf = await asyncio.to_thread(gpd.read_file, str(path), **read_kwargs)
 
         if gdf.empty:
             return make_error_response("File contains no features")
+
+        # Guard against returning an unbounded number of features.
+        if (count_error := _check_feature_count(len(gdf))) is not None:
+            return make_error_response(count_error)
 
         # Convert to GeoJSON
         geojson = gdf.__geo_interface__
@@ -93,7 +145,7 @@ async def read_geo_file(
         layers = None
         try:
             import fiona
-            layers = fiona.listlayers(file_path)
+            layers = fiona.listlayers(str(path))
         except Exception:
             pass
 
@@ -132,6 +184,7 @@ async def read_geo_file(
             "bounds": list(gdf.total_bounds) if not gdf.empty else None,
         }
 
+        data = await _offload_large_features(data, "read")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -172,6 +225,15 @@ async def write_geo_file(
     if not feature_list:
         return make_error_response("FeatureCollection contains no features")
 
+    if (count_error := _check_feature_count(len(feature_list))) is not None:
+        return make_error_response(count_error)
+
+    # Resolve the output path inside the sandbox (blocks writing outside it).
+    try:
+        out_path = safe_path(file_path)
+    except PathSecurityError as e:
+        return make_error_response(str(e))
+
     try:
         # Create GeoDataFrame from GeoJSON
         gdf = gpd.GeoDataFrame.from_features(feature_list)
@@ -185,17 +247,16 @@ async def write_geo_file(
                 gdf.set_crs("EPSG:4326", inplace=True)
 
         # Ensure parent directory exists
-        path = Path(file_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write file
-        gdf.to_file(file_path, driver=driver)
+        # Write file (offload blocking serialization off the event loop).
+        await asyncio.to_thread(gdf.to_file, str(out_path), driver=driver)
 
         # Get file info
-        file_size_mb = path.stat().st_size / (1024 * 1024)
+        file_size_mb = out_path.stat().st_size / (1024 * 1024)
 
         data = {
-            "file_path": str(path.absolute()),
+            "file_path": str(out_path),
             "feature_count": len(gdf),
             "driver": driver,
         }
@@ -263,8 +324,10 @@ async def spatial_join(
         if left_gdf.crs != right_gdf.crs:
             right_gdf = right_gdf.to_crs(left_gdf.crs)
 
-        # Perform spatial join
-        result = gpd.sjoin(left_gdf, right_gdf, how=how, predicate=predicate)
+        # Perform spatial join (CPU-heavy → run in a worker thread)
+        result = await asyncio.to_thread(
+            gpd.sjoin, left_gdf, right_gdf, how=how, predicate=predicate
+        )
 
         # Convert to GeoJSON
         geojson = result.__geo_interface__
@@ -284,6 +347,7 @@ async def spatial_join(
             "columns": list(result.columns),
         }
 
+        data = await _offload_large_features(data, "join")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -316,7 +380,7 @@ async def clip_features(
         # Parse clip geometry
         if clip_geometry.get("type") == "FeatureCollection":
             clip_gdf = gpd.GeoDataFrame.from_features(clip_geometry.get("features", []))
-            clip_geom = clip_gdf.unary_union
+            clip_geom = clip_gdf.union_all()
         elif clip_geometry.get("type") == "Feature":
             clip_geom = shape(clip_geometry.get("geometry"))
         else:
@@ -326,8 +390,8 @@ async def clip_features(
         if gdf.crs is None:
             gdf = gdf.set_crs("EPSG:4326")
 
-        # Clip
-        result = gpd.clip(gdf, clip_geom)
+        # Clip (CPU-heavy → run in a worker thread)
+        result = await asyncio.to_thread(gpd.clip, gdf, clip_geom)
 
         if result.empty:
             return make_error_response("Clip resulted in no features")
@@ -347,6 +411,7 @@ async def clip_features(
             "bounds": list(result.total_bounds),
         }
 
+        data = await _offload_large_features(data, "clip")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -384,15 +449,15 @@ async def dissolve_features(
                 f"Field '{by}' not found. Available: {list(gdf.columns)}"
             )
 
-        # Dissolve
+        # Dissolve (CPU-heavy → run in a worker thread)
         if by:
-            result = gdf.dissolve(by=by, aggfunc=aggfunc).reset_index()
+            result = await asyncio.to_thread(
+                lambda: gdf.dissolve(by=by, aggfunc=aggfunc).reset_index()
+            )
         else:
             # Dissolve all into one
-            result = gpd.GeoDataFrame(
-                geometry=[gdf.unary_union],
-                crs=gdf.crs
-            )
+            union = await asyncio.to_thread(gdf.union_all)
+            result = gpd.GeoDataFrame(geometry=[union], crs=gdf.crs)
 
         # Convert to GeoJSON
         geojson = result.__geo_interface__
@@ -410,6 +475,7 @@ async def dissolve_features(
             "aggfunc": str(aggfunc),
         }
 
+        data = await _offload_large_features(data, "dissolve")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -455,8 +521,8 @@ async def overlay_features(
         if gdf1.crs != gdf2.crs:
             gdf2 = gdf2.to_crs(gdf1.crs)
 
-        # Perform overlay
-        result = gpd.overlay(gdf1, gdf2, how=how)
+        # Perform overlay (CPU-heavy → run in a worker thread)
+        result = await asyncio.to_thread(gpd.overlay, gdf1, gdf2, how=how)
 
         if result.empty:
             return make_error_response(f"Overlay '{how}' resulted in no features")
@@ -478,6 +544,7 @@ async def overlay_features(
             "columns": list(result.columns),
         }
 
+        data = await _offload_large_features(data, "overlay")
         return make_success_response(data, metadata)
 
     except Exception as e:
@@ -516,9 +583,11 @@ async def merge_features(
         target_crs = gdfs[0].crs
         gdfs = [gdf.to_crs(target_crs) if gdf.crs != target_crs else gdf for gdf in gdfs]
 
-        # Concatenate
+        # Concatenate (CPU-heavy → run in a worker thread)
         import pandas as pd
-        result = gpd.GeoDataFrame(pd.concat(gdfs, ignore_index=True), crs=target_crs)
+        result = await asyncio.to_thread(
+            lambda: gpd.GeoDataFrame(pd.concat(gdfs, ignore_index=True), crs=target_crs)
+        )
 
         # Convert to GeoJSON
         geojson = result.__geo_interface__
@@ -535,6 +604,7 @@ async def merge_features(
             "columns": list(result.columns),
         }
 
+        data = await _offload_large_features(data, "merge")
         return make_success_response(data, metadata)
 
     except Exception as e:

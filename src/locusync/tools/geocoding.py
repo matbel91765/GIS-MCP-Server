@@ -5,7 +5,9 @@ from typing import Any, cast
 
 import aiohttp
 
+from locusync.cache import cached
 from locusync.config import get_config
+from locusync.http import get_session
 from locusync.utils import (
     get_nominatim_limiter,
     make_error_response,
@@ -48,7 +50,8 @@ async def _nominatim_request(
         "Accept": "application/json",
     }
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         headers=headers,
@@ -85,7 +88,8 @@ async def _pelias_geocode(address: str) -> dict[str, Any]:
 
     headers = {"Accept": "application/json"}
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         headers=headers,
@@ -126,7 +130,8 @@ async def _pelias_reverse(lat: float, lon: float) -> dict[str, Any]:
 
     headers = {"Accept": "application/json"}
 
-    async with aiohttp.ClientSession() as session, session.get(
+    session = await get_session()
+    async with session.get(
         url,
         params=params,
         headers=headers,
@@ -136,6 +141,7 @@ async def _pelias_reverse(lat: float, lon: float) -> dict[str, Any]:
         return cast(dict[str, Any], await response.json())
 
 
+@cached("geocode", key_args=("address", "provider"))
 async def geocode_address(address: str, provider: str = "nominatim") -> dict[str, Any]:
     """Geocode an address to coordinates.
 
@@ -298,11 +304,17 @@ async def geocode_address(address: str, provider: str = "nominatim") -> dict[str
         )
 
 
+BATCH_GEOCODE_LIMIT = 25
+
+
 async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
-    """Batch geocode multiple addresses with rate limiting.
+    """Batch geocode multiple addresses with rate limiting and deduplication.
+
+    Duplicate addresses are geocoded only once (and repeats hit the result
+    cache), so a batch of 25 with many repeats stays cheap.
 
     Args:
-        addresses: List of address strings to geocode (max 10).
+        addresses: List of address strings to geocode (max 25).
 
     Returns:
         GIS response with results for all addresses.
@@ -314,41 +326,35 @@ async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
     if not isinstance(addresses, list):
         return make_error_response("Addresses must be provided as a list")
 
-    if len(addresses) > 10:
+    if len(addresses) > BATCH_GEOCODE_LIMIT:
         return make_error_response(
-            f"Too many addresses: {len(addresses)}. Maximum is 10 to respect rate limits."
+            f"Too many addresses: {len(addresses)}. "
+            f"Maximum is {BATCH_GEOCODE_LIMIT} to respect rate limits."
         )
 
+    # Geocode each distinct address once; map normalized key -> result.
+    unique_results: dict[str, dict[str, Any]] = {}
+    for address in addresses:
+        key = (address or "").strip().lower()
+        if key in unique_results:
+            continue
+        try:
+            unique_results[key] = await geocode_address(address)
+        except Exception as e:
+            logger.exception(f"Unexpected error processing address '{address}': {e}")
+            unique_results[key] = make_error_response(f"Processing failed: {str(e)}")
+
+    # Reassemble per original index, preserving order and duplicates.
     results = []
     success_count = 0
     failure_count = 0
-
-    # Process each address with rate limiting
     for idx, address in enumerate(addresses):
-        try:
-            result = await geocode_address(address)
-
-            # Track success/failure
-            if result["success"]:
-                success_count += 1
-            else:
-                failure_count += 1
-
-            # Add the result with the original address
-            results.append({
-                "index": idx,
-                "address": address,
-                "result": result
-            })
-
-        except Exception as e:
-            logger.exception(f"Unexpected error processing address '{address}': {e}")
+        result = unique_results[(address or "").strip().lower()]
+        if result["success"]:
+            success_count += 1
+        else:
             failure_count += 1
-            results.append({
-                "index": idx,
-                "address": address,
-                "result": make_error_response(f"Processing failed: {str(e)}")
-            })
+        results.append({"index": idx, "address": address, "result": result})
 
     # Build response
     data = {
@@ -356,7 +362,8 @@ async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
         "summary": {
             "total": len(addresses),
             "successful": success_count,
-            "failed": failure_count
+            "failed": failure_count,
+            "unique_geocoded": len(unique_results),
         }
     }
 
@@ -376,6 +383,7 @@ async def batch_geocode(addresses: list[str]) -> dict[str, Any]:
         )
 
 
+@cached("reverse_geocode", key_args=("lat", "lon", "provider"))
 async def reverse_geocode_coords(
     lat: float, lon: float, provider: str = "nominatim"
 ) -> dict[str, Any]:
@@ -550,3 +558,69 @@ async def reverse_geocode_coords(
             f"Reverse geocoding failed: {str(e)}",
             metadata={"source": provider}
         )
+
+
+BATCH_REVERSE_LIMIT = 25
+
+
+async def batch_reverse_geocode(coordinates: list[list[float]]) -> dict[str, Any]:
+    """Reverse geocode multiple coordinates with rate limiting and deduplication.
+
+    Args:
+        coordinates: List of [lat, lon] pairs (max 25).
+
+    Returns:
+        GIS response with an address result per input coordinate.
+    """
+    if not coordinates:
+        return make_error_response("Coordinate list cannot be empty")
+    if not isinstance(coordinates, list):
+        return make_error_response("Coordinates must be provided as a list")
+    if len(coordinates) > BATCH_REVERSE_LIMIT:
+        return make_error_response(
+            f"Too many coordinates: {len(coordinates)}. "
+            f"Maximum is {BATCH_REVERSE_LIMIT} to respect rate limits."
+        )
+
+    unique_results: dict[tuple[float, float], dict[str, Any]] = {}
+    for i, pt in enumerate(coordinates):
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            return make_error_response(f"Coordinate {i} must be a [lat, lon] pair")
+        key = (round(float(pt[0]), 6), round(float(pt[1]), 6))
+        if key in unique_results:
+            continue
+        try:
+            unique_results[key] = await reverse_geocode_coords(pt[0], pt[1])
+        except Exception as e:
+            logger.exception(f"Unexpected error reverse geocoding {pt}: {e}")
+            unique_results[key] = make_error_response(f"Processing failed: {str(e)}")
+
+    results = []
+    success_count = 0
+    failure_count = 0
+    for idx, pt in enumerate(coordinates):
+        key = (round(float(pt[0]), 6), round(float(pt[1]), 6))
+        result = unique_results[key]
+        if result["success"]:
+            success_count += 1
+        else:
+            failure_count += 1
+        results.append({"index": idx, "coordinate": list(pt), "result": result})
+
+    data = {
+        "results": results,
+        "summary": {
+            "total": len(coordinates),
+            "successful": success_count,
+            "failed": failure_count,
+            "unique_geocoded": len(unique_results),
+        },
+    }
+    metadata = {"source": "nominatim", "batch_size": len(coordinates), "rate_limited": True}
+
+    if success_count > 0:
+        return make_success_response(data, metadata)
+    return make_error_response(
+        "All coordinates failed to reverse geocode",
+        metadata={**metadata, "results": results},
+    )
